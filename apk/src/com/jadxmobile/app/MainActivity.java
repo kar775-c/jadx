@@ -427,10 +427,8 @@ public class MainActivity extends Activity {
                                 + " > '" + installLog.getAbsolutePath() + "' 2>&1 < /dev/null &";
                     } else {
                         setStep(40, "Запуск JADX сервера в Termux...");
-                        // Smart command: if start.sh exists, sync latest index.html/server.py if needed and run; otherwise auto-install!
+                        // Smart command: if already installed, launch directly without downgrading local files; otherwise auto-install!
                         bashCmd = "if [ -x /data/data/com.termux/files/home/jadx-mobile/start.sh ] && [ -x /data/data/com.termux/files/home/jadx-mobile/jadx/bin/jadx ]; then "
-                                + "cp -f '" + stagePath + "/index.html' /data/data/com.termux/files/home/jadx-mobile/static/index.html 2>/dev/null || true; "
-                                + "cp -f '" + stagePath + "/server.py' /data/data/com.termux/files/home/jadx-mobile/server.py 2>/dev/null || true; "
                                 + "JADX_NO_OPEN=1 nohup bash /data/data/com.termux/files/home/jadx-mobile/start.sh " + TERMUX_PORT
                                 + " > /data/data/com.termux/files/home/jadx-mobile/server.log 2>&1 < /dev/null & "
                                 + "else "
@@ -641,8 +639,8 @@ public class MainActivity extends Activity {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/status").openConnection();
-            conn.setConnectTimeout(450);
-            conn.setReadTimeout(450);
+            conn.setConnectTimeout(1000);
+            conn.setReadTimeout(2500);
             conn.setRequestMethod("GET");
             return conn.getResponseCode() == 200;
         } catch (Throwable ignored) {
