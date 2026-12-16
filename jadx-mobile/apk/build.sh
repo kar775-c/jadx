@@ -37,9 +37,30 @@ LIBS_CP="$(find "$LIBS_DIR" -maxdepth 1 -name '*.jar' | paste -sd ':' -)"
 mapfile -t JAVA_FILES < <(find "$APP_DIR/src" "$GEN_DIR" -name '*.java')
 javac -encoding UTF-8 --release 11 -cp "$ANDROID_JAR:$LIBS_CP" -d "$OBJ_DIR" "${JAVA_FILES[@]}"
 
-echo "[3/6] Packaging app classes and running D8 (multidex, min-api 26)..."
+echo "[3/6] Patching desktop-only AWT classes & running D8 (multidex, min-api 26)..."
 jar cf "$BUILD_DIR/app-classes.jar" -C "$OBJ_DIR" .
-mapfile -t LIB_JARS < <(find "$LIBS_DIR" -maxdepth 1 -name '*.jar' | sort)
+PATCHED_LIBS="$BUILD_DIR/libs-patched"
+mkdir -p "$PATCHED_LIBS"
+python3 - "$LIBS_DIR" "$PATCHED_LIBS" <<'PYEOF'
+import glob, os, shutil, sys, zipfile
+
+libs_dir, out_dir = sys.argv[1], sys.argv[2]
+for jar in sorted(glob.glob(os.path.join(libs_dir, "*.jar"))):
+    base = os.path.basename(jar)
+    dest = os.path.join(out_dir, base)
+    if base.startswith("jadx-core-"):
+        # Strip desktop Res9patchStreamDecoder (uses javax.imageio/java.awt); our Android-safe version is in app-classes.jar
+        with zipfile.ZipFile(jar, "r") as zin, zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_STORED) as zout:
+            for item in zin.infolist():
+                if item.filename.startswith("jadx/core/utils/android/Res9patchStreamDecoder"):
+                    print("  - stripped desktop class:", item.filename)
+                    continue
+                zout.writestr(item, zin.read(item.filename))
+    else:
+        shutil.copy2(jar, dest)
+PYEOF
+
+mapfile -t LIB_JARS < <(find "$PATCHED_LIBS" -maxdepth 1 -name '*.jar' | sort)
 java -Xmx2048m -cp "$R8_JAR" com.android.tools.r8.D8 \
   --release \
   --min-api 26 \

@@ -3,7 +3,11 @@ package com.jadxmobile.app;
 import android.content.Context;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
@@ -11,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
+import jadx.api.args.GeneratedRenamesMappingFileMode;
 import jadx.api.impl.NoOpCodeCache;
 import jadx.api.plugins.JadxPlugin;
 import jadx.api.plugins.loader.JadxPluginLoader;
@@ -108,6 +113,21 @@ public class JadxEngine {
         System.setProperty("org.slf4j.simpleLogger.defaultLogLevel", "warn");
     }
 
+    public static void saveCrashLog(Context ctx, String tag, Throwable t) {
+        try {
+            StringWriter sw = new StringWriter();
+            PrintWriter pw = new PrintWriter(sw);
+            pw.println("=== " + tag + " (" + new java.util.Date() + ") ===");
+            t.printStackTrace(pw);
+            pw.flush();
+            File f = new File(ctx.getFilesDir(), "last_crash.txt");
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(sw.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static List<JadxPlugin> createBundledPlugins() {
         return Arrays.<JadxPlugin>asList(
                 new DexInputPlugin(),
@@ -122,120 +142,138 @@ public class JadxEngine {
 
     public static Result decompile(Context ctx, File inputFile, File outDir, Options opts, RunHandle handle, Callback cb) {
         Result res = new Result();
-        configureSystemProperties(ctx);
+        try {
+            configureSystemProperties(ctx);
+            System.gc();
 
-        final File cfgDir = new File(ctx.getFilesDir(), "jadx-config");
-        final File cacheDir = new File(ctx.getCacheDir(), "jadx-cache");
-        final File tmpDir = new File(ctx.getCacheDir(), "jadx-tmp");
-        cfgDir.mkdirs();
-        cacheDir.mkdirs();
-        tmpDir.mkdirs();
-        outDir.mkdirs();
+            final File cfgDir = new File(ctx.getFilesDir(), "jadx-config");
+            final File cacheDir = new File(ctx.getCacheDir(), "jadx-cache");
+            final File tmpDir = new File(ctx.getCacheDir(), "jadx-tmp");
+            cfgDir.mkdirs();
+            cacheDir.mkdirs();
+            tmpDir.mkdirs();
+            outDir.mkdirs();
 
-        JadxArgs args = new JadxArgs();
-        args.setInputFile(inputFile);
-        args.setOutDir(outDir);
-        int threads = Math.max(1, Math.min(opts != null ? opts.threads : 2, 6));
-        args.setThreadsCount(threads);
-        args.setShowInconsistentCode(opts == null || opts.showBadCode);
-        args.setDeobfuscationOn(opts != null && opts.deobf);
-        args.setSkipResources(opts != null && opts.noRes);
-        args.setUseImports(true);
-        args.setCodeCache(NoOpCodeCache.INSTANCE);
-        args.setFilesGetter(new IJadxFilesGetter() {
-            @Override
-            public Path getConfigDir() {
-                return cfgDir.toPath();
-            }
+            boolean deobf = opts != null && opts.deobf;
+            boolean noRes = opts != null && opts.noRes;
+            int threads = Math.max(1, Math.min(opts != null ? opts.threads : 2, 6));
 
-            @Override
-            public Path getCacheDir() {
-                return cacheDir.toPath();
-            }
+            JadxArgs args = new JadxArgs();
+            args.setInputFile(inputFile);
+            args.setOutDir(outDir);
+            args.setThreadsCount(threads);
+            args.setShowInconsistentCode(opts == null || opts.showBadCode);
+            args.setDeobfuscationOn(deobf);
+            // Always direct generated .jobf mapping into writable outDir (never next to read-only /data/app/.../base.apk)
+            args.setGeneratedRenamesMappingFile(new File(outDir, "deobf.jobf"));
+            args.setGeneratedRenamesMappingFileMode(
+                    deobf ? GeneratedRenamesMappingFileMode.OVERWRITE : GeneratedRenamesMappingFileMode.IGNORE);
+            args.setSkipResources(noRes);
+            args.setUseImports(true);
+            args.setUseHeadersForDetectResourceExtensions(false);
+            args.setCodeCache(NoOpCodeCache.INSTANCE);
+            args.setFilesGetter(new IJadxFilesGetter() {
+                @Override
+                public Path getConfigDir() {
+                    return cfgDir.toPath();
+                }
 
-            @Override
-            public Path getTempDir() {
-                return tmpDir.toPath();
-            }
-        });
-        args.setPluginLoader(new JadxPluginLoader() {
-            @Override
-            public List<JadxPlugin> load() {
-                return createBundledPlugins();
-            }
+                @Override
+                public Path getCacheDir() {
+                    return cacheDir.toPath();
+                }
 
-            @Override
-            public void close() throws IOException {
-            }
-        });
+                @Override
+                public Path getTempDir() {
+                    return tmpDir.toPath();
+                }
+            });
+            args.setPluginLoader(new JadxPluginLoader() {
+                @Override
+                public List<JadxPlugin> load() {
+                    return createBundledPlugins();
+                }
 
-        cb.onLog("Движок: JADX " + getVersion() + " (встроенный ART, потоков: " + threads + ")");
-        cb.onLog("Файл: " + inputFile.getName() + " (" + (inputFile.length() / 1024) + " KB)");
-        cb.onProgress(5);
+                @Override
+                public void close() throws IOException {
+                }
+            });
 
-        try (JadxDecompiler jadx = new JadxDecompiler(args)) {
-            if (handle.isCancelled()) {
-                res.cancelled = true;
-                return res;
-            }
-            cb.onLog("Загрузка DEX/классов и ресурсов...");
-            jadx.load();
-            if (handle.isCancelled()) {
-                res.cancelled = true;
-                return res;
-            }
+            long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024 * 1024);
+            cb.onLog("Движок: JADX " + getVersion() + " (потоков: " + threads + ", heap: " + maxHeapMb + " MB" + (deobf ? ", deobf" : "") + ")");
+            cb.onLog("Файл: " + inputFile.getName() + " (" + (inputFile.length() / 1024) + " KB)");
+            cb.onProgress(5);
 
-            res.classesCount = jadx.getClasses().size();
-            res.resourcesCount = jadx.getResources().size();
-            cb.onLog("Загружено классов: " + res.classesCount + ", ресурсов: " + res.resourcesCount);
-            cb.onProgress(15);
-
-            ITaskExecutor executor = jadx.getSaveTaskExecutor();
-            handle.setExecutor(executor);
-            int totalTasks = Math.max(1, executor.getTasksCount());
-            cb.onLog("Запуск декомпиляции (" + totalTasks + " задач)...");
-
-            executor.execute();
-
-            int lastLoggedPct = -1;
-            while (executor.isRunning()) {
+            try (JadxDecompiler jadx = new JadxDecompiler(args)) {
                 if (handle.isCancelled()) {
-                    executor.terminate();
-                    break;
+                    res.cancelled = true;
+                    return res;
                 }
-                int done = executor.getProgress();
-                int pct = 15 + (int) Math.min(84L, (done * 84L) / totalTasks);
-                cb.onProgress(pct);
-                if (pct - lastLoggedPct >= 10) {
-                    lastLoggedPct = pct;
-                    cb.onLog("Прогресс: " + pct + "% (" + done + "/" + totalTasks + ")");
+                cb.onLog(deobf ? "Загрузка DEX, ресурсов и запуск деобфускации..." : "Загрузка DEX/классов и ресурсов...");
+                jadx.load();
+                if (handle.isCancelled()) {
+                    res.cancelled = true;
+                    return res;
                 }
-                try {
-                    Thread.sleep(250);
-                } catch (InterruptedException ie) {
+
+                res.classesCount = jadx.getClasses().size();
+                res.resourcesCount = jadx.getResources().size();
+                cb.onLog("Загружено классов: " + res.classesCount + ", ресурсов: " + res.resourcesCount);
+                cb.onProgress(15);
+
+                ITaskExecutor executor = jadx.getSaveTaskExecutor();
+                handle.setExecutor(executor);
+                int totalTasks = Math.max(1, executor.getTasksCount());
+                cb.onLog("Запуск декомпиляции (" + totalTasks + " задач)...");
+
+                executor.execute();
+
+                int lastLoggedPct = -1;
+                while (executor.isRunning()) {
                     if (handle.isCancelled()) {
                         executor.terminate();
                         break;
                     }
+                    int done = executor.getProgress();
+                    int pct = 15 + (int) Math.min(84L, (done * 84L) / totalTasks);
+                    cb.onProgress(pct);
+                    if (pct - lastLoggedPct >= 10) {
+                        lastLoggedPct = pct;
+                        cb.onLog("Прогресс: " + pct + "% (" + done + "/" + totalTasks + ")");
+                    }
+                    try {
+                        Thread.sleep(250);
+                    } catch (InterruptedException ie) {
+                        if (handle.isCancelled()) {
+                            executor.terminate();
+                            break;
+                        }
+                    }
                 }
-            }
-            executor.awaitTermination();
+                executor.awaitTermination();
 
-            if (handle.isCancelled()) {
-                res.cancelled = true;
-                cb.onLog("Декомпиляция отменена пользователем.");
+                if (handle.isCancelled()) {
+                    res.cancelled = true;
+                    cb.onLog("Декомпиляция отменена пользователем.");
+                    return res;
+                }
+
+                res.errorsCount = jadx.getErrorsCount();
+                res.warnsCount = jadx.getWarnsCount();
+                cb.onProgress(100);
+                cb.onLog("Завершено! Ошибок: " + res.errorsCount + ", предупреждений: " + res.warnsCount);
+                res.success = true;
                 return res;
             }
-
-            res.errorsCount = jadx.getErrorsCount();
-            res.warnsCount = jadx.getWarnsCount();
-            cb.onProgress(100);
-            cb.onLog("Завершено! Ошибок: " + res.errorsCount + ", предупреждений: " + res.warnsCount);
-            res.success = true;
-            return res;
         } catch (OutOfMemoryError oom) {
             System.gc();
+            saveCrashLog(ctx, "JadxEngine OOM", oom);
             res.errorMessage = "Недостаточно памяти (OOM). Попробуйте 1 поток и/или опцию «Только код (без res)».";
+            cb.onLog("ERROR: " + res.errorMessage);
+            return res;
+        } catch (StackOverflowError soe) {
+            saveCrashLog(ctx, "JadxEngine StackOverflow", soe);
+            res.errorMessage = "Переполнение стека на сложном обфусцированном классе (StackOverflowError).";
             cb.onLog("ERROR: " + res.errorMessage);
             return res;
         } catch (Throwable t) {
@@ -244,12 +282,14 @@ public class JadxEngine {
                 cb.onLog("Декомпиляция отменена.");
                 return res;
             }
+            saveCrashLog(ctx, "JadxEngine Error", t);
             String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() != null ? t.getMessage() : "неизвестная ошибка");
             res.errorMessage = msg;
             cb.onLog("ERROR: " + msg);
             return res;
         } finally {
             handle.setExecutor(null);
+            System.gc();
         }
     }
 }

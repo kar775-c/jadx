@@ -47,7 +47,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 
 public class MainActivity extends Activity {
-    private static final int INSTALL_VERSION = 2;
+    private static final int INSTALL_VERSION = 3;
     private static final String PREFS_NAME = "jadx_mobile_installer";
     private static final String KEY_INSTALLED_VER = "installed_version";
     private static final int REQ_FILE_CHOOSER = 1001;
@@ -299,11 +299,16 @@ public class MainActivity extends Activity {
                     SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
                     sp.edit().putInt(KEY_INSTALLED_VER, INSTALL_VERSION).apply();
 
-                    // Step 4: Start embedded HTTP server + Foreground Service
-                    setStep(85, "Запуск локального HTTP-сервера...");
-                    int port = JadxServerService.ensureStarted(MainActivity.this);
-                    activePort = port;
+                    // Step 4: Start dedicated :engine Foreground Service and wait for local HTTP server
+                    setStep(85, "Запуск изолированного процесса движка JADX...");
                     startForegroundServerService();
+                    int port = waitForEngineServer(10000);
+                    if (port <= 0) {
+                        // Fallback: start in-process if OS blocked background service start
+                        appendLog("Фоновый процесс не ответил, запуск встроенного сервера напрямую...");
+                        port = JadxServerService.ensureStarted(MainActivity.this);
+                    }
+                    activePort = port;
                     appendLog("Локальный сервер запущен на http://127.0.0.1:" + port);
 
                     // Step 5: Open embedded WebView UI
@@ -342,9 +347,62 @@ public class MainActivity extends Activity {
             } else {
                 startService(svc);
             }
-        } catch (Throwable ignored) {
-            // Even if background service launch is restricted, in-process server is already running
+        } catch (Throwable t) {
+            try {
+                Intent svc = new Intent(this, JadxServerService.class);
+                svc.setAction(JadxServerService.ACTION_START);
+                startService(svc);
+            } catch (Throwable ignored) {
+            }
         }
+    }
+
+    private int readSavedPort() {
+        try {
+            File f = new File(getFilesDir(), "server_port.txt");
+            if (f.isFile()) {
+                byte[] buf = new byte[32];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        int p = Integer.parseInt(new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8).trim());
+                        if (p >= 1024 && p <= 65535) return p;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 8765;
+    }
+
+    private boolean probeServerPort(int port) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/status").openConnection();
+            conn.setConnectTimeout(400);
+            conn.setReadTimeout(400);
+            conn.setRequestMethod("GET");
+            return conn.getResponseCode() == 200;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private int waitForEngineServer(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            int p = readSavedPort();
+            if (probeServerPort(p)) return p;
+            if (p != 8765 && probeServerPort(8765)) return 8765;
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ie) {
+                break;
+            }
+        }
+        return -1;
     }
 
     private void unpackAsset(String assetPath, File destFile) throws Exception {
@@ -489,43 +547,30 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void restartEngine() {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    startForegroundServerService();
+                    Toast.makeText(MainActivity.this, "Перезапуск движка JADX...", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void exportProject(final String projectId) {
             handler.post(new Runnable() {
                 @Override
                 public void run() {
-                    Toast.makeText(MainActivity.this, "Упаковка " + projectId + ".zip...", Toast.LENGTH_SHORT).show();
-                }
-            });
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
                     try {
-                        EmbeddedJadxServer srv = JadxServerService.getServer();
-                        if (srv == null) throw new IllegalStateException("Сервер не активен");
-                        File outDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                        if (outDir == null || (!outDir.exists() && !outDir.mkdirs()) || !outDir.canWrite()) {
-                            outDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                        }
-                        if (outDir == null) outDir = getFilesDir();
-                        outDir.mkdirs();
-                        final File dest = new File(outDir, projectId + ".zip");
-                        srv.exportProjectToFile(projectId, dest);
-                        handler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                Toast.makeText(MainActivity.this, "Экспортировано: " + dest.getAbsolutePath(), Toast.LENGTH_LONG).show();
-                            }
-                        });
-                    } catch (final Exception e) {
-                        handler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                Toast.makeText(MainActivity.this, "Ошибка экспорта: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                            }
-                        });
+                        String enc = java.net.URLEncoder.encode(projectId, "UTF-8").replace("+", "%20");
+                        String url = "http://127.0.0.1:" + activePort + "/api/project/" + enc + "/export";
+                        downloadUrlToPublicDownloads(url, projectId + ".zip");
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Ошибка экспорта: " + e.getMessage(), Toast.LENGTH_LONG).show();
                     }
                 }
-            }, "JadxExport").start();
+            });
         }
     }
 

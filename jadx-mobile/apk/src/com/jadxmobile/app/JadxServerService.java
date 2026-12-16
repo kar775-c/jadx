@@ -10,7 +10,10 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 public class JadxServerService extends Service {
     public static final String ACTION_START = "com.jadxmobile.app.START_SERVER";
@@ -25,11 +28,6 @@ public class JadxServerService extends Service {
         return serverInstance;
     }
 
-    public static int getActivePort() {
-        EmbeddedJadxServer s = serverInstance;
-        return (s != null && s.isRunning()) ? s.getPort() : -1;
-    }
-
     public static String getLastStartError() {
         return lastStartError;
     }
@@ -38,11 +36,40 @@ public class JadxServerService extends Service {
         if (serverInstance == null) {
             serverInstance = new EmbeddedJadxServer(ctx.getApplicationContext());
         }
+        int port;
         if (!serverInstance.isRunning()) {
             lastStartError = null;
-            return serverInstance.start(8765);
+            port = serverInstance.start(8765);
+        } else {
+            port = serverInstance.getPort();
         }
-        return serverInstance.getPort();
+        writePortFile(ctx, port);
+        return port;
+    }
+
+    private static void writePortFile(android.content.Context ctx, int port) {
+        try {
+            File f = new File(ctx.getFilesDir(), "server_port.txt");
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(String.valueOf(port).getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                JadxEngine.saveCrashLog(JadxServerService.this, "EngineProcess/" + t.getName(), e);
+                if (prev != null) {
+                    prev.uncaughtException(t, e);
+                }
+            }
+        });
     }
 
     @Override
@@ -57,6 +84,7 @@ public class JadxServerService extends Service {
             port = ensureStarted(this);
         } catch (IOException e) {
             lastStartError = e.getMessage();
+            JadxEngine.saveCrashLog(this, "ServerStart", e);
         }
 
         Notification notif = buildNotification(port);

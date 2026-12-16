@@ -943,7 +943,7 @@ async function uploadAndDecompile() {
   }
 }
 
-async function pollJob(jobId) {
+async function pollJob(jobId, failCount = 0) {
   try {
     const job = await api('/api/jobs/' + encodeURIComponent(jobId));
     document.getElementById('jobTitle').textContent =
@@ -957,7 +957,7 @@ async function pollJob(jobId) {
     logs.scrollTop = logs.scrollHeight;
 
     if (job.status === 'running' || job.status === 'queued') {
-      setTimeout(() => pollJob(jobId), 700);
+      setTimeout(() => pollJob(jobId, 0), 700);
     } else {
       state.activeJobId = null;
       document.getElementById('btnCancelJob').style.display = 'none';
@@ -967,7 +967,18 @@ async function pollJob(jobId) {
       }
     }
   } catch (e) {
-    setTimeout(() => pollJob(jobId), 1500);
+    if (failCount >= 3) {
+      state.activeJobId = null;
+      document.getElementById('btnCancelJob').style.display = 'none';
+      document.getElementById('jobTitle').textContent = 'Движок перезапущен (нехватка RAM или ошибка задачи)';
+      const logs = document.getElementById('jobLogs');
+      logs.textContent += '\n[!] Процесс движка был остановлен системой (обычно при нехватке памяти на крупном APK).\nПопробуйте выбрать 1 поток и/или включить «Только код (без res)».';
+      if (window.AndroidBridge && window.AndroidBridge.restartEngine) {
+        window.AndroidBridge.restartEngine();
+      }
+      return;
+    }
+    setTimeout(() => pollJob(jobId, failCount + 1), 1200);
   }
 }
 
