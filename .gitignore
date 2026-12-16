@@ -25,9 +25,9 @@ apk/*.idsig
 *.tar.gz
 
 # Local JADX distribution, runtime data & user files
-jadx/
-projects/
-uploads/
+/jadx/
+/projects/
+/uploads/
 server.log
 *.log
 __pycache__/
