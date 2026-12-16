@@ -10,6 +10,7 @@
 *secret*
 
 # Build artifacts & downloaded third-party binaries/JARs
+apk/assets/termux/
 apk/build/
 apk/libs/
 apk/tools/

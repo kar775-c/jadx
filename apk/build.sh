@@ -71,7 +71,17 @@ java -Xmx2048m -cp "$R8_JAR" com.android.tools.r8.D8 \
 
 ls -lh "$DEX_DIR"
 
-echo "[4/6] Packaging base APK resources & assets..."
+echo "[4/6] Staging Termux installer assets & packaging base APK..."
+ROOT_DIR="$(cd "$APP_DIR/.." && pwd)"
+mkdir -p "$APP_DIR/assets/termux"
+cp -f "$APP_DIR/assets/www/index.html" "$ROOT_DIR/static/index.html"
+cp -f "$ROOT_DIR/server.py" "$APP_DIR/assets/termux/server.py"
+cp -f "$ROOT_DIR/DexPatcher.java" "$APP_DIR/assets/termux/DexPatcher.java"
+cp -f "$ROOT_DIR/start.sh" "$APP_DIR/assets/termux/start.sh"
+cp -f "$ROOT_DIR/jadx-cli.sh" "$APP_DIR/assets/termux/jadx-cli.sh"
+cp -f "$ROOT_DIR/install-termux.sh" "$APP_DIR/assets/termux/install-termux.sh"
+cp -f "$APP_DIR/assets/www/index.html" "$APP_DIR/assets/termux/index.html"
+
 aapt package -f \
   -M "$APP_DIR/AndroidManifest.xml" \
   -S "$APP_DIR/res" \

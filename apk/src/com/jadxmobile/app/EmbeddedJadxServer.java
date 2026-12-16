@@ -64,6 +64,7 @@ public class EmbeddedJadxServer {
     private static final Pattern RE_SEARCH = Pattern.compile("^/api/project/([^/]+)/search$");
     private static final Pattern RE_EXPORT = Pattern.compile("^/api/project/([^/]+)/export$");
     private static final Pattern RE_PROJECT = Pattern.compile("^/api/project/([^/]+)$");
+    private static final Pattern RE_REBUILD = Pattern.compile("^/api/project/([^/]+)/rebuild$");
     private static final Pattern RE_CANCEL = Pattern.compile("^/api/jobs/([^/]+)/cancel$");
 
     private final Context appContext;
@@ -250,6 +251,8 @@ public class EmbeddedJadxServer {
                     handleGet(path, qs, out);
                 } else if ("POST".equals(method)) {
                     handlePost(path, qs, headers, in, out);
+                } else if ("PUT".equals(method)) {
+                    handlePut(path, qs, headers, in, out);
                 } else if ("DELETE".equals(method)) {
                     handleDelete(path, out);
                 } else if ("OPTIONS".equals(method)) {
@@ -283,6 +286,7 @@ public class EmbeddedJadxServer {
             obj.put("jadx_version", JadxEngine.getVersion());
             obj.put("jadx_installed", true);
             obj.put("standalone", true);
+            obj.put("can_rebuild", false);
             obj.put("projects_dir", projectsDir.getAbsolutePath());
             File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             obj.put("default_browse", (dl != null && dl.exists()) ? dl.getAbsolutePath() : appContext.getFilesDir().getAbsolutePath());
@@ -586,6 +590,12 @@ public class EmbeddedJadxServer {
             return;
         }
 
+        Matcher mRebuild = RE_REBUILD.matcher(path);
+        if (mRebuild.matches()) {
+            sendJson(out, 400, errorJson("Сборка и подпись APK (javac + D8 + smali + apksigner) работает в режиме Termux. Нажмите ⚙ вверху экрана и выберите «Termux / OpenJDK»."));
+            return;
+        }
+
         Matcher mCancel = RE_CANCEL.matcher(path);
         if (mCancel.matches()) {
             String jobId = mCancel.group(1);
@@ -601,6 +611,58 @@ public class EmbeddedJadxServer {
             return;
         }
 
+        sendJson(out, 404, errorJson("Not found"));
+    }
+
+    private void handlePut(String path, Map<String, String> qs, Map<String, String> headers,
+                           InputStream in, OutputStream out) throws Exception {
+        Matcher mFile = RE_FILE.matcher(path);
+        if (mFile.matches()) {
+            String pid = urlDecode(mFile.group(1));
+            File pdir = resolveInside(projectsDir, pid);
+            String rel = qs.containsKey("path") ? qs.get("path") : "";
+            File fpath = resolveInside(pdir, rel);
+            byte[] bodyBytes = readRequestBody(in, headers);
+            JSONObject body = new JSONObject(new String(bodyBytes, StandardCharsets.UTF_8));
+            if (!body.has("content")) {
+                sendJson(out, 400, errorJson("Missing content"));
+                return;
+            }
+            String content = body.getString("content");
+            File parent = fpath.getParentFile();
+            if (parent != null) parent.mkdirs();
+            writeString(fpath, content);
+
+            // Track modified file in project.json
+            File metaFile = new File(pdir, "project.json");
+            JSONObject meta = new JSONObject();
+            if (metaFile.isFile()) {
+                try {
+                    meta = new JSONObject(new String(readFileHead(metaFile, 256 * 1024), StandardCharsets.UTF_8));
+                } catch (Exception ignored) {
+                }
+            }
+            JSONArray mods = meta.optJSONArray("modified_files");
+            if (mods == null) mods = new JSONArray();
+            boolean exists = false;
+            for (int i = 0; i < mods.length(); i++) {
+                if (rel.equals(mods.optString(i))) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) mods.put(rel);
+            meta.put("modified_files", mods);
+            writeString(metaFile, meta.toString(2));
+
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("path", rel);
+            resp.put("size", fpath.length());
+            resp.put("modified_files", mods);
+            sendJson(out, 200, resp);
+            return;
+        }
         sendJson(out, 404, errorJson("Not found"));
     }
 

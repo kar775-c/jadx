@@ -164,6 +164,12 @@
     padding: 0 12px; white-space: pre; vertical-align: top; color: var(--text);
   }
   .code-container.wrap .lc { white-space: pre-wrap; word-break: break-word; }
+  .code-editor-ta {
+    width: 100%; height: 100%; border: none; outline: none; resize: none;
+    background: #101318; color: var(--text);
+    font-family: var(--code-font); font-size: var(--font-size); line-height: 1.5;
+    padding: 12px; tab-size: 4;
+  }
 
   /* Syntax colors */
   .tok-kw { color: #c792ea; font-weight: 500; }
@@ -273,6 +279,7 @@
     <button class="btn icon" id="btnMenu" title="Дерево файлов">☰</button>
     <div class="brand">JADX <span id="jadxVer" style="font-size:11px;color:var(--text-dim);font-weight:400;"></span></div>
     <div class="proj-badge" id="projBadge">Проект не выбран</div>
+    <button class="btn icon" id="btnMode" title="Режим (Termux / ART)" style="display:none;">⚙</button>
     <button class="btn" id="btnSearch" title="Поиск по проекту">🔍</button>
     <button class="btn primary" id="btnOpen">+ APK</button>
   </div>
@@ -287,6 +294,7 @@
         <button class="btn sm" id="btnManifest" disabled>Manifest</button>
         <button class="btn sm active" id="btnCollapse" title="Сворачивать пакеты com.example">Пакеты</button>
         <button class="btn sm" id="btnExport" disabled title="Скачать ZIP">ZIP</button>
+        <button class="btn sm primary" id="btnRebuild" disabled title="Собрать и подписать APK">🔨 APK</button>
       </div>
       <div class="tree-scroll" id="treeContainer">
         <div style="padding:16px;color:var(--text-dim);font-size:12px;">
@@ -301,6 +309,10 @@
       <div class="file-toolbar" id="fileToolbar" style="display:none;">
         <div class="file-path" id="activePath"></div>
         <input class="in-file-find" id="inFileFind" placeholder="Найти в файле..." />
+        <button class="btn sm" id="btnEdit" title="Редактировать файл">✏️ Редакт.</button>
+        <button class="btn sm primary" id="btnSaveFile" style="display:none;">💾 Сохранить</button>
+        <button class="btn sm" id="btnCancelEdit" style="display:none;">Отмена</button>
+        <button class="btn sm" id="btnOpenSmali" style="display:none;" title="Открыть Smali этого класса для 100% надёжной пересборки">Smali</button>
         <button class="btn sm" id="btnFontDec">A-</button>
         <button class="btn sm" id="btnFontInc">A+</button>
         <button class="btn sm" id="btnWrap">Перенос</button>
@@ -346,6 +358,14 @@
               <option value="2" selected>2</option>
               <option value="4">4</option>
               <option value="6">6</option>
+            </select>
+          </label>
+          <label id="optMemWrap">RAM (JVM):
+            <select id="optMem">
+              <option value="1024">1024 MB</option>
+              <option value="2048" selected>2048 MB</option>
+              <option value="3072">3072 MB</option>
+              <option value="4096">4096 MB</option>
             </select>
           </label>
         </div>
@@ -403,6 +423,29 @@
   </div>
 </div>
 
+<!-- Rebuild APK Modal -->
+<div class="modal-wrap" id="modalRebuild">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Пересборка и подпись APK</h3>
+      <button class="btn sm" onclick="closeModal('modalRebuild')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div style="font-size:12px;color:var(--text-dim);line-height:1.5;">
+        Поддерживается пересборка изменённых <code>.smali</code> (кнопка <b>Smali</b> на любом Java-классе — 100% надёжно), простых <code>.java</code> файлов (через <code>javac + D8</code>) и файлов в <code>resources/assets/</code> с автоматическим <code>zipalign</code> и подписью <code>apksigner</code>.
+      </div>
+      <div id="rebuildModList" style="font-family:var(--code-font);font-size:11.5px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;max-height:120px;overflow:auto;"></div>
+      <button class="btn primary" id="btnStartRebuild" onclick="startRebuildApk()">🔨 Собрать и подписать APK</button>
+      <div class="progress-box" id="rebuildBox" style="display:none;">
+        <b id="rebuildTitle" style="font-size:13px;">Сборка...</b>
+        <div class="pbar-bg"><div class="pbar-fill" id="rebuildBar"></div></div>
+        <div class="log-box" id="rebuildLogs"></div>
+        <a class="btn primary" id="btnDownloadRebuilt" style="display:none;text-decoration:none;" target="_blank">⬇ Скачать собранный APK</a>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Search Modal -->
 <div class="modal-wrap" id="modalSearch">
   <div class="modal">
@@ -445,6 +488,7 @@ const state = {
   activeJobId: null,
   browseParent: null,
   installedApps: [],
+  editing: false,
 };
 
 function esc(s) {
@@ -622,6 +666,8 @@ async function selectProject(proj) {
   document.getElementById('projBadge').textContent = proj.name;
   document.getElementById('btnManifest').disabled = !proj.manifest_path;
   document.getElementById('btnExport').disabled = false;
+  document.getElementById('btnRebuild').disabled = false;
+  state.editing = false;
   renderTabs();
   await loadTreeInto(document.getElementById('treeContainer'), '');
   if (proj.manifest_path) {
@@ -691,8 +737,19 @@ async function openFile(relPath, targetLine = 1) {
 
 function activateTab(relPath) {
   state.activeTabPath = relPath;
+  state.editing = false;
   renderTabs();
   renderActiveFile();
+}
+
+function updateEditButtons(d) {
+  const isText = d && d.kind === 'text';
+  document.getElementById('btnEdit').style.display = (isText && !state.editing) ? 'inline-flex' : 'none';
+  document.getElementById('btnSaveFile').style.display = (isText && state.editing) ? 'inline-flex' : 'none';
+  document.getElementById('btnCancelEdit').style.display = (isText && state.editing) ? 'inline-flex' : 'none';
+  document.getElementById('inFileFind').style.display = state.editing ? 'none' : 'inline-block';
+  const showSmali = isText && !state.editing && d.path.startsWith('sources/') && d.ext === '.java' && !state.status.standalone;
+  document.getElementById('btnOpenSmali').style.display = showSmali ? 'inline-flex' : 'none';
 }
 
 function renderActiveFile(targetLine = null) {
@@ -704,6 +761,7 @@ function renderActiveFile(targetLine = null) {
   document.getElementById('activePath').textContent = `${d.path} (${fmtSize(d.size)})`;
   document.getElementById('btnRaw').href = `/api/project/${encodeURIComponent(state.project.id)}/file?path=${encodeURIComponent(d.path)}&raw=1`;
   document.getElementById('inFileFind').value = '';
+  updateEditButtons(d);
 
   const cc = document.getElementById('codeContainer');
   cc.style.setProperty('--font-size', state.fontSize + 'px');
@@ -715,6 +773,20 @@ function renderActiveFile(targetLine = null) {
   }
   if (d.kind === 'binary') {
     cc.innerHTML = `<div class="empty-state"><h2>Бинарный файл</h2><p>${esc(d.path)} (${fmtSize(d.size)})</p><a class="btn primary" href="${d.raw_url}" target="_blank" style="text-decoration:none;">Скачать файл</a></div>`;
+    return;
+  }
+
+  if (state.editing) {
+    cc.innerHTML = `<textarea class="code-editor-ta" id="codeEditorTa" spellcheck="false"></textarea>`;
+    const ta = document.getElementById('codeEditorTa');
+    ta.value = d.content || '';
+    ta.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveActiveFile();
+      }
+    });
+    ta.focus();
     return;
   }
 
@@ -814,9 +886,14 @@ async function loadProjectsList() {
 async function loadInstalledApps() {
   const box = document.getElementById('appsList');
   box.innerHTML = '<div style="color:var(--text-dim);font-size:12px;">Загрузка списка приложений...</div>';
-  const showSys = document.getElementById('appsShowSystem').checked ? 1 : 0;
+  const showSys = document.getElementById('appsShowSystem').checked;
   try {
-    const data = await api('/api/apps?system=' + showSys);
+    let data;
+    if (window.AndroidBridge && window.AndroidBridge.getInstalledApps) {
+      data = JSON.parse(window.AndroidBridge.getInstalledApps(showSys));
+    } else {
+      data = await api('/api/apps?system=' + (showSys ? 1 : 0));
+    }
     state.installedApps = data.apps || [];
     renderAppsList();
   } catch (e) {
@@ -897,6 +974,7 @@ function getDecompileOptions() {
     no_res: document.getElementById('optNoRes').checked,
     show_bad_code: document.getElementById('optBadCode').checked,
     threads: parseInt(document.getElementById('optThreads').value, 10),
+    max_mem_mb: parseInt(document.getElementById('optMem').value, 10),
   };
 }
 
@@ -1063,6 +1141,116 @@ document.getElementById('btnExport').onclick = () => {
     window.open(url, '_blank');
   }
 };
+
+/* Inline File Editing, Smali Extraction & APK Rebuild */
+async function saveActiveFile() {
+  if (!state.project || !state.editing) return;
+  const tab = state.tabs.find(t => t.path === state.activeTabPath);
+  const ta = document.getElementById('codeEditorTa');
+  if (!tab || !ta) return;
+  try {
+    const res = await api(`/api/project/${encodeURIComponent(state.project.id)}/file?path=${encodeURIComponent(tab.path)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: ta.value }),
+    });
+    tab.data.content = ta.value;
+    tab.data.size = res.size;
+    state.project.modified_files = res.modified_files || [];
+    state.editing = false;
+    renderActiveFile();
+    toast('Файл сохранён ✓');
+  } catch (e) {
+    toast('Ошибка сохранения: ' + e.message);
+  }
+}
+
+document.getElementById('btnEdit').onclick = () => {
+  state.editing = true;
+  renderActiveFile();
+};
+document.getElementById('btnCancelEdit').onclick = () => {
+  state.editing = false;
+  renderActiveFile();
+};
+document.getElementById('btnSaveFile').onclick = () => saveActiveFile();
+
+document.getElementById('btnOpenSmali').onclick = async () => {
+  const tab = state.tabs.find(t => t.path === state.activeTabPath);
+  if (!state.project || !tab) return;
+  toast('Извлечение Smali из исходного APK...');
+  try {
+    const res = await api(`/api/project/${encodeURIComponent(state.project.id)}/smali`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ java_path: tab.path }),
+    });
+    await openFile(res.smali_path, 1);
+    toast('Открыт Smali (можно редактировать и собирать APK)');
+  } catch (e) {
+    toast('Ошибка Smali: ' + e.message);
+  }
+};
+
+document.getElementById('btnRebuild').onclick = async () => {
+  if (!state.project) return;
+  openModal('modalRebuild');
+  if (window.innerWidth <= 820) toggleSidebar(false);
+  const mods = state.project.modified_files || [];
+  const box = document.getElementById('rebuildModList');
+  if (mods.length) {
+    box.innerHTML = '<b>Изменённые файлы (' + mods.length + '):</b><br>' + mods.map(m => '• ' + esc(m)).join('<br>');
+  } else {
+    box.innerHTML = '<span style="color:var(--text-dim);">Пока нет изменённых файлов (можно отредактировать файл кнопкой «✏️ Редакт.» или переподписать копию исходного APK).</span>';
+  }
+};
+
+async function startRebuildApk() {
+  if (!state.project) return;
+  const box = document.getElementById('rebuildBox');
+  const dl = document.getElementById('btnDownloadRebuilt');
+  box.style.display = 'flex';
+  dl.style.display = 'none';
+  document.getElementById('rebuildTitle').textContent = 'Запуск пересборки APK...';
+  document.getElementById('rebuildBar').style.width = '8%';
+  document.getElementById('rebuildLogs').textContent = '';
+  document.getElementById('btnStartRebuild').disabled = true;
+  try {
+    const res = await api(`/api/project/${encodeURIComponent(state.project.id)}/rebuild`, { method: 'POST' });
+    pollRebuildJob(res.job_id);
+  } catch (e) {
+    document.getElementById('rebuildTitle').textContent = 'Ошибка: ' + e.message;
+    document.getElementById('rebuildLogs').textContent = e.message;
+    document.getElementById('btnStartRebuild').disabled = false;
+  }
+}
+
+async function pollRebuildJob(jobId) {
+  try {
+    const job = await api('/api/jobs/' + encodeURIComponent(jobId));
+    document.getElementById('rebuildBar').style.width = Math.max(8, job.progress || 0) + '%';
+    const logs = document.getElementById('rebuildLogs');
+    logs.textContent = (job.logs || []).join('\n');
+    logs.scrollTop = logs.scrollHeight;
+    if (job.status === 'running' || job.status === 'queued') {
+      document.getElementById('rebuildTitle').textContent = `Сборка APK... ${job.progress || 0}%`;
+      setTimeout(() => pollRebuildJob(jobId), 700);
+    } else {
+      document.getElementById('btnStartRebuild').disabled = false;
+      if (job.status === 'done') {
+        document.getElementById('rebuildTitle').textContent = `Готово за ${job.elapsed}с · ${job.rebuilt_path || ''}`;
+        const dl = document.getElementById('btnDownloadRebuilt');
+        dl.href = job.rebuilt_url;
+        dl.style.display = 'inline-flex';
+        toast('APK собран и подписан!');
+      } else {
+        document.getElementById('rebuildTitle').textContent = 'Ошибка сборки APK';
+      }
+    }
+  } catch (e) {
+    setTimeout(() => pollRebuildJob(jobId), 1200);
+  }
+}
 document.getElementById('btnFontDec').onclick = () => {
   state.fontSize = Math.max(9, state.fontSize - 1);
   document.getElementById('codeContainer').style.setProperty('--font-size', state.fontSize + 'px');
@@ -1099,7 +1287,18 @@ document.getElementById('btnParentDir').onclick = () => {
 (async function init() {
   try {
     state.status = await api('/api/status');
-    document.getElementById('jadxVer').textContent = 'v' + state.status.jadx_version;
+    const modeTag = state.status.standalone ? 'ART' : 'Termux';
+    document.getElementById('jadxVer').textContent = 'v' + state.status.jadx_version + ' · ' + modeTag;
+    if (state.status.standalone) {
+      document.getElementById('optMemWrap').style.display = 'none';
+    } else {
+      document.getElementById('optThreads').value = '4';
+    }
+    if (window.AndroidBridge && window.AndroidBridge.openModeScreen) {
+      const bm = document.getElementById('btnMode');
+      bm.style.display = 'inline-flex';
+      bm.onclick = () => window.AndroidBridge.openModeScreen();
+    }
     document.getElementById('btnHomeDir').onclick = () => browseDir(state.status.home);
     if (window.AndroidBridge && window.AndroidBridge.requestStoragePermission) {
       document.getElementById('btnGrantStorage').style.display = 'inline-flex';

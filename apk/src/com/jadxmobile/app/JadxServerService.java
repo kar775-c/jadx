@@ -39,7 +39,7 @@ public class JadxServerService extends Service {
         int port;
         if (!serverInstance.isRunning()) {
             lastStartError = null;
-            port = serverInstance.start(8765);
+            port = serverInstance.start(8766);
         } else {
             port = serverInstance.getPort();
         }

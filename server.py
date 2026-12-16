@@ -140,7 +140,11 @@ def run_decompile_job(job_id: str, input_path: Path, project_id: str, options: d
     if options.get("show_bad_code", True):
         cmd.append("--show-bad-code")
     if options.get("deobf", False):
-        cmd.append("--deobf")
+        cmd.extend([
+            "--deobf",
+            "--deobf-cfg-file", str(out_dir / "deobf.jobf"),
+            "--deobf-cfg-file-mode", "overwrite",
+        ])
     if options.get("no_res", False):
         cmd.append("--no-res")
     if options.get("no_imports", False):
@@ -210,7 +214,7 @@ def run_decompile_job(job_id: str, input_path: Path, project_id: str, options: d
         if ret == 0 or has_output:
             meta = {
                 "id": project_id,
-                "name": input_path.name,
+                "name": options.get("display_name") or input_path.name,
                 "source_path": str(input_path),
                 "created_at": int(time.time()),
                 "elapsed_sec": elapsed,
@@ -401,6 +405,253 @@ def search_project(project_dir: Path, query: str, mode: str = "code", use_regex:
     return {"results": results, "truncated": truncated}
 
 
+def ensure_dex_patcher() -> tuple:
+    """Compile DexPatcher.java once into __pycache__/dexpatcher and return (classes_dir, classpath)."""
+    libs_dir = BASE_DIR / "apk" / "libs"
+    jars = sorted(str(p) for p in libs_dir.glob("*.jar")) if libs_dir.is_dir() else []
+    if not jars:
+        raise RuntimeError("Не найдены библиотеки smali/dexlib2 в apk/libs (выполните bash apk/fetch-deps.sh)")
+    cp = ":".join(jars)
+    src = BASE_DIR / "DexPatcher.java"
+    if not src.is_file():
+        raise RuntimeError(f"Не найден {src}")
+    out_dir = BASE_DIR / "__pycache__" / "dexpatcher"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cls = out_dir / "DexPatcher.class"
+    if not cls.is_file() or cls.stat().st_mtime < src.stat().st_mtime:
+        res = subprocess.run(
+            ["javac", "-encoding", "UTF-8", "--release", "11", "-cp", cp, "-d", str(out_dir), str(src)],
+            capture_output=True, text=True
+        )
+        if res.returncode != 0:
+            raise RuntimeError("Ошибка компиляции DexPatcher: " + (res.stderr or res.stdout))
+    return out_dir, f"{out_dir}:{cp}"
+
+
+def update_project_meta(project_dir: Path, updater):
+    meta_file = project_dir / "project.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {"id": project_dir.name, "name": project_dir.name}
+    else:
+        meta = {"id": project_dir.name, "name": project_dir.name}
+    updater(meta)
+    meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
+
+
+def run_rebuild_job(job_id: str, project_id: str):
+    pdir = PROJECTS_DIR / project_id
+    meta_file = pdir / "project.json"
+    start_ts = time.time()
+
+    def log(msg: str, progress=None):
+        with JOBS_LOCK:
+            JOBS[job_id]["logs"].append(msg)
+            if len(JOBS[job_id]["logs"]) > 400:
+                JOBS[job_id]["logs"] = JOBS[job_id]["logs"][-400:]
+            if progress is not None:
+                JOBS[job_id]["progress"] = progress
+
+    with JOBS_LOCK:
+        JOBS[job_id]["status"] = "running"
+
+    work_dir = pdir / ".rebuild_tmp"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else {}
+        orig_apk = Path(meta.get("source_path", ""))
+        if not orig_apk.is_file():
+            raise RuntimeError(f"Исходный APK не найден: {orig_apk}")
+
+        modified = list(dict.fromkeys(meta.get("modified_files", [])))
+        # Also include any .smali files under smali/
+        smali_root = pdir / "smali"
+        if smali_root.is_dir():
+            for fp in smali_root.rglob("*.smali"):
+                rel = str(fp.relative_to(pdir)).replace("\\", "/")
+                if rel not in modified:
+                    modified.append(rel)
+
+        log(f"Исходный APK: {orig_apk.name}", 10)
+        log(f"Изменённых файлов: {len(modified)}")
+        if not modified:
+            log("Изменений не обнаружено — переподписываем копию исходного APK.")
+
+        java_files = [pdir / m for m in modified if m.startswith("sources/") and m.endswith(".java") and (pdir / m).is_file()]
+        smali_files = [pdir / m for m in modified if m.startswith("smali/") and m.endswith(".smali") and (pdir / m).is_file()]
+        asset_files = [m for m in modified if m.startswith("resources/assets/") and (pdir / m).is_file()]
+        raw_res_files = [m for m in modified if (m.startswith("resources/lib/") or m.startswith("resources/kotlin/")) and (pdir / m).is_file()]
+        xml_res_files = [m for m in modified if (m.startswith("resources/res/") or m == "resources/AndroidManifest.xml") and (pdir / m).is_file()]
+
+        if xml_res_files:
+            log(f"Внимание: {len(xml_res_files)} XML/res файлов изменено (без apktool двоичный AXML/resources.arsc не перепаковывается; патчатся код и assets/).")
+
+        _, patcher_cp = ensure_dex_patcher()
+        patch_dexes = []
+
+        # 1. Compile modified .smali files (100% reliable)
+        if smali_files:
+            log(f"Компиляция {len(smali_files)} .smali файлов...", 25)
+            smali_stage = work_dir / "smali_stage"
+            for sf in smali_files:
+                rel = sf.relative_to(smali_root)
+                dst = smali_stage / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, dst)
+            smali_dex = work_dir / "smali_patch.dex"
+            res = subprocess.run(
+                ["java", "-Xmx1024m", "-cp", patcher_cp, "DexPatcher", "compile-smali", str(smali_stage), str(smali_dex)],
+                capture_output=True, text=True
+            )
+            if res.returncode != 0:
+                raise RuntimeError("Ошибка сборки Smali:\n" + (res.stderr or res.stdout).strip())
+            patch_dexes.append(smali_dex)
+            log("Smali успешно скомпилирован в DEX ✓", 40)
+
+        # 2. Compile modified .java files via javac + D8
+        if java_files:
+            log(f"Компиляция {len(java_files)} .java файлов (javac + D8)...", 45)
+            android_jar = BASE_DIR / "apk" / "tools" / "android-34.jar"
+            r8_jar = BASE_DIR / "apk" / "tools" / "r8.jar"
+            if not android_jar.is_file():
+                cand = Path("/usr/lib/android-sdk/platforms/android-23/android.jar")
+                android_jar = cand if cand.is_file() else android_jar
+            if not android_jar.is_file() or not r8_jar.is_file():
+                raise RuntimeError("Не найдены apk/tools/android-34.jar или r8.jar — выполните bash apk/fetch-deps.sh")
+            cls_out = work_dir / "java_obj"
+            cls_out.mkdir(parents=True, exist_ok=True)
+            jcmd = [
+                "javac", "-encoding", "UTF-8", "--release", "11",
+                "-cp", str(android_jar),
+                "-sourcepath", str(pdir / "sources"),
+                "-d", str(cls_out),
+            ] + [str(f) for f in java_files]
+            jres = subprocess.run(jcmd, capture_output=True, text=True)
+            if jres.returncode != 0:
+                err_txt = (jres.stderr or jres.stdout).strip()
+                raise RuntimeError(
+                    "Не удалось скомпилировать .java (декомпилированный код может зависеть от скрытых/обфусцированных классов).\n"
+                    "Совет: откройте нужный класс и нажмите кнопку «Smali» — Smali собирается обратно на 100%.\n\n"
+                    + err_txt[:1500]
+                )
+            java_jar = work_dir / "java_patch.jar"
+            subprocess.run(["jar", "cf", str(java_jar), "-C", str(cls_out), "."], check=True)
+            d8_out = work_dir / "java_dex"
+            d8_out.mkdir(parents=True, exist_ok=True)
+            dres = subprocess.run(
+                ["java", "-Xmx1536m", "-cp", str(r8_jar), "com.android.tools.r8.D8",
+                 "--release", "--min-api", "26", "--lib", str(android_jar),
+                 "--output", str(d8_out), str(java_jar)],
+                capture_output=True, text=True
+            )
+            if dres.returncode != 0:
+                raise RuntimeError("Ошибка D8:\n" + (dres.stderr or dres.stdout).strip())
+            for df in sorted(d8_out.glob("classes*.dex")):
+                patch_dexes.append(df)
+            log("Java успешно скомпилирован в DEX ✓", 60)
+
+        # 3. Merge DEX patches into APK copy (also strips old META-INF signatures)
+        merged_apk = work_dir / "merged.apk"
+        log("Патчинг DEX и очистка старой подписи APK...", 70)
+        mcmd = ["java", "-Xmx1536m", "-cp", patcher_cp, "DexPatcher", "merge-dex", str(orig_apk), str(merged_apk)] + [str(d) for d in patch_dexes]
+        mres = subprocess.run(mcmd, capture_output=True, text=True)
+        if mres.returncode != 0:
+            raise RuntimeError("Ошибка патчинга DEX:\n" + (mres.stderr or mres.stdout).strip())
+        for ln in (mres.stdout or "").splitlines():
+            if ln.strip():
+                log("  " + ln.strip())
+
+        # 4. Patch modified assets/ or raw files directly into merged_apk
+        raw_patches = asset_files + raw_res_files
+        if raw_patches:
+            log(f"Обновление {len(raw_patches)} файлов в assets/...", 80)
+            patched_apk = work_dir / "patched_assets.apk"
+            patch_map = {}
+            for rel in raw_patches:
+                apk_entry = rel[len("resources/"):]
+                patch_map[apk_entry] = (pdir / rel).read_bytes()
+            with zipfile.ZipFile(merged_apk, "r") as zin, zipfile.ZipFile(patched_apk, "w", zipfile.ZIP_DEFLATED) as zout:
+                seen = set()
+                for info in zin.infolist():
+                    if info.filename in patch_map:
+                        zout.writestr(info.filename, patch_map[info.filename])
+                        seen.add(info.filename)
+                    else:
+                        zout.writestr(info, zin.read(info.filename))
+                for k, data in patch_map.items():
+                    if k not in seen:
+                        zout.writestr(k, data)
+            merged_apk = patched_apk
+
+        # 5. zipalign
+        aligned_apk = work_dir / "aligned.apk"
+        if shutil.which("zipalign"):
+            log("Выравнивание APK (zipalign)...", 86)
+            zres = subprocess.run(["zipalign", "-f", "4", str(merged_apk), str(aligned_apk)], capture_output=True, text=True)
+            if zres.returncode != 0:
+                raise RuntimeError("Ошибка zipalign: " + (zres.stderr or zres.stdout))
+        else:
+            shutil.copy2(merged_apk, aligned_apk)
+
+        # 6. Sign APK with apksigner
+        keystore = BASE_DIR / "apk" / "debug.keystore"
+        if not keystore.is_file():
+            keystore.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([
+                "keytool", "-genkeypair", "-keystore", str(keystore),
+                "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+                "-storepass", "android", "-keypass", "android",
+                "-dname", "CN=JadxMobile,O=JadxMobile,C=US"
+            ], check=True, capture_output=True)
+
+        rebuilt_dir = pdir / "rebuilt"
+        rebuilt_dir.mkdir(parents=True, exist_ok=True)
+        out_name = f"{project_id}_rebuilt.apk"
+        signed_apk = rebuilt_dir / out_name
+        log("Подпись APK (apksigner v2/v3)...", 92)
+        sres = subprocess.run([
+            "apksigner", "sign",
+            "--ks", str(keystore),
+            "--ks-key-alias", "androiddebugkey",
+            "--ks-pass", "pass:android",
+            "--key-pass", "pass:android",
+            "--out", str(signed_apk),
+            str(aligned_apk),
+        ], capture_output=True, text=True)
+        if sres.returncode != 0:
+            raise RuntimeError("Ошибка apksigner:\n" + (sres.stderr or sres.stdout))
+
+        public_path = str(signed_apk)
+        dl_dir = Path("/sdcard/Download")
+        if dl_dir.is_dir() and os.access(dl_dir, os.W_OK):
+            dst_pub = dl_dir / out_name
+            shutil.copy2(signed_apk, dst_pub)
+            public_path = str(dst_pub)
+
+        elapsed = round(time.time() - start_ts, 2)
+        log(f"Готово! Подписанный APK: {public_path}", 100)
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "done"
+            JOBS[job_id]["elapsed"] = elapsed
+            JOBS[job_id]["rebuilt_path"] = public_path
+            JOBS[job_id]["rebuilt_name"] = out_name
+            JOBS[job_id]["rebuilt_url"] = f"/api/project/{urllib.parse.quote(project_id)}/rebuilt"
+    except Exception as e:
+        elapsed = round(time.time() - start_ts, 2)
+        log(f"ERROR: {e}")
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "error"
+            JOBS[job_id]["elapsed"] = elapsed
+            JOBS[job_id]["error"] = str(e)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 class JadxHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -454,6 +705,8 @@ class JadxHandler(BaseHTTPRequestHandler):
             self.send_json({
                 "jadx_version": get_jadx_version(),
                 "jadx_installed": JADX_BIN.exists(),
+                "standalone": False,
+                "can_rebuild": True,
                 "projects_dir": str(PROJECTS_DIR),
                 "default_browse": "/sdcard/Download" if Path("/sdcard/Download").exists() else str(Path.home()),
                 "home": "/data/data/com.termux/files/home" if Path("/data/data/com.termux/files/home").exists() else str(Path.home()),
@@ -614,6 +867,22 @@ class JadxHandler(BaseHTTPRequestHandler):
             self.send_json(res)
             return
 
+        m_rebuilt = re.fullmatch(r"/api/project/([^/]+)/rebuilt", path)
+        if m_rebuilt:
+            pid = urllib.parse.unquote(m_rebuilt.group(1))
+            pdir = resolve_inside(PROJECTS_DIR, pid)
+            rebuilt_apk = pdir / "rebuilt" / f"{pid}_rebuilt.apk"
+            if not rebuilt_apk.is_file():
+                self.send_json({"error": "Собранный APK не найден"}, 404)
+                return
+            data = rebuilt_apk.read_bytes()
+            self.send_bytes(
+                data,
+                "application/vnd.android.package-archive",
+                extra_headers={"Content-Disposition": f'attachment; filename="{rebuilt_apk.name}"'},
+            )
+            return
+
         m_export = re.fullmatch(r"/api/project/([^/]+)/export", path)
         if m_export:
             pid = urllib.parse.unquote(m_export.group(1))
@@ -680,7 +949,8 @@ class JadxHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": "JADX CLI не установлен"}, 500)
                 return
 
-            project_id = safe_slug(input_path.name)
+            display_name = str(body.get("display_name") or "").strip() or input_path.name
+            project_id = safe_slug(display_name)
             job_id = uuid.uuid4().hex[:12]
             options = {
                 "threads": int(body.get("threads", min(4, os.cpu_count() or 4))),
@@ -688,16 +958,17 @@ class JadxHandler(BaseHTTPRequestHandler):
                 "deobf": bool(body.get("deobf", False)),
                 "no_res": bool(body.get("no_res", False)),
                 "show_bad_code": bool(body.get("show_bad_code", True)),
+                "display_name": display_name,
             }
 
             with JOBS_LOCK:
                 JOBS[job_id] = {
                     "id": job_id,
                     "project_id": project_id,
-                    "input_name": input_path.name,
+                    "input_name": display_name,
                     "status": "queued",
                     "progress": 0,
-                    "logs": [f"Запуск JADX для {input_path.name}..."],
+                    "logs": [f"Запуск JADX для {display_name}..."],
                     "cancelled": False,
                 }
 
@@ -708,6 +979,64 @@ class JadxHandler(BaseHTTPRequestHandler):
             )
             t.start()
             self.send_json({"job_id": job_id, "project_id": project_id})
+            return
+
+        m_smali = re.fullmatch(r"/api/project/([^/]+)/smali", path)
+        if m_smali:
+            pid = urllib.parse.unquote(m_smali.group(1))
+            pdir = resolve_inside(PROJECTS_DIR, pid)
+            if not pdir.is_dir():
+                self.send_json({"error": "Project not found"}, 404)
+                return
+            try:
+                body = self.read_json_body()
+                java_rel = str(body.get("java_path", "")).strip()
+                if not java_rel.startswith("sources/") or not java_rel.endswith(".java"):
+                    self.send_json({"error": "Выберите .java файл из sources/"}, 400)
+                    return
+                meta = json.loads((pdir / "project.json").read_text(encoding="utf-8"))
+                orig_apk = Path(meta.get("source_path", ""))
+                if not orig_apk.is_file():
+                    self.send_json({"error": f"Исходный APK не найден: {orig_apk}"}, 404)
+                    return
+                cls_rel = java_rel[len("sources/"):-len(".java")]
+                descriptor = f"L{cls_rel};"
+                smali_out = pdir / "smali"
+                _, cp = ensure_dex_patcher()
+                res = subprocess.run(
+                    ["java", "-Xmx1024m", "-cp", cp, "DexPatcher", "extract-smali", str(orig_apk), descriptor, str(smali_out)],
+                    capture_output=True, text=True
+                )
+                if res.returncode != 0:
+                    self.send_json({"error": (res.stderr or res.stdout).strip() or "Не удалось извлечь Smali"}, 500)
+                    return
+                target_smali = f"smali/{cls_rel}.smali"
+                self.send_json({"smali_path": target_smali, "ok": True})
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
+            return
+
+        m_rebuild = re.fullmatch(r"/api/project/([^/]+)/rebuild", path)
+        if m_rebuild:
+            pid = urllib.parse.unquote(m_rebuild.group(1))
+            pdir = resolve_inside(PROJECTS_DIR, pid)
+            if not pdir.is_dir():
+                self.send_json({"error": "Project not found"}, 404)
+                return
+            job_id = uuid.uuid4().hex[:12]
+            with JOBS_LOCK:
+                JOBS[job_id] = {
+                    "id": job_id,
+                    "project_id": pid,
+                    "input_name": f"{pid}_rebuilt.apk",
+                    "status": "queued",
+                    "progress": 5,
+                    "logs": ["Запуск пересборки APK..."],
+                    "cancelled": False,
+                }
+            t = threading.Thread(target=run_rebuild_job, args=(job_id, pid), daemon=True)
+            t.start()
+            self.send_json({"job_id": job_id, "project_id": pid})
             return
 
         m_cancel = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
@@ -723,6 +1052,49 @@ class JadxHandler(BaseHTTPRequestHandler):
             if proc and proc.poll() is None:
                 proc.terminate()
             self.send_json({"ok": True})
+            return
+
+        self.send_json({"error": "Not found"}, 404)
+
+    def do_PUT(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        m_file = re.fullmatch(r"/api/project/([^/]+)/file", path)
+        if m_file:
+            pid = urllib.parse.unquote(m_file.group(1))
+            pdir = resolve_inside(PROJECTS_DIR, pid)
+            rel = qs.get("path", [""])[0]
+            try:
+                fpath = resolve_inside(pdir, rel)
+            except PermissionError:
+                self.send_json({"error": "Invalid path"}, 403)
+                return
+            try:
+                body = self.read_json_body()
+                content = body.get("content")
+                if content is None:
+                    self.send_json({"error": "Missing content"}, 400)
+                    return
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_text(str(content), encoding="utf-8")
+
+                def add_mod(meta):
+                    mods = list(meta.get("modified_files", []))
+                    if rel not in mods:
+                        mods.append(rel)
+                    meta["modified_files"] = mods
+
+                meta = update_project_meta(pdir, add_mod)
+                self.send_json({
+                    "ok": True,
+                    "path": rel,
+                    "size": fpath.stat().st_size,
+                    "modified_files": meta.get("modified_files", []),
+                })
+            except Exception as e:
+                self.send_json({"error": str(e)}, 500)
             return
 
         self.send_json({"error": "Not found"}, 404)
