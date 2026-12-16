@@ -1,3 +1,13 @@
+> **JADX Mobile (Android Fork by kar775)**
+>
+> Это официальный GitHub-форк **[skylot/jadx](https://github.com/skylot/jadx)** с добавлением автономного Android-приложения **JADX Mobile** (встроенный `jadx-core 1.5.6` + 7 плагинов ввода без Swing и без Termux, экран установщика, мобильный WebView-интерфейс и выбор установленных APK).
+>
+> - Исходники мобильного клиента и инструкция по сборке: **[jadx-mobile/](jadx-mobile/README.md)**
+> - Готовый APK для Android 8.0+: **[Releases → `JadxMobile.apk`](https://github.com/kar775-c/jadx/releases)**
+> - Лицензия: **Apache License 2.0** (см. `LICENSE` и `jadx-mobile/NOTICE`).
+
+---
+
 <img src="https://raw.githubusercontent.com/skylot/jadx/master/jadx-gui/src/main/resources/logos/jadx-logo.png" width="64" align="left" alt="jadx logo" />
 
 ## JADX
