@@ -62,14 +62,66 @@ def resolve_inside(root: Path, rel: str) -> Path:
     return target
 
 
+_JADX_VERSION_CACHE = None
+
+
 def get_jadx_version() -> str:
+    global _JADX_VERSION_CACHE
+    if _JADX_VERSION_CACHE is not None:
+        return _JADX_VERSION_CACHE
     if not JADX_BIN.exists():
         return "not installed"
     try:
         res = subprocess.run([str(JADX_BIN), "--version"], capture_output=True, text=True, timeout=10)
-        return (res.stdout or res.stderr).strip() or "unknown"
+        v = (res.stdout or res.stderr).strip() or "unknown"
+        _JADX_VERSION_CACHE = v
+        return v
     except Exception as e:
         return f"error: {e}"
+
+
+def list_installed_apps(include_system: bool = False) -> list:
+    pm_bin = "/system/bin/pm" if os.path.exists("/system/bin/pm") else shutil.which("pm")
+    if not pm_bin:
+        return []
+    cmd = [pm_bin, "list", "packages", "-f"]
+    if not include_system:
+        cmd.append("-3")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except Exception:
+        return []
+    apps = []
+    for raw in (res.stdout or "").splitlines():
+        line = raw.strip()
+        if not line.startswith("package:") or "=" not in line:
+            continue
+        body = line[len("package:"):]
+        # Use rsplit because Android 11+ /data/app/~~base64==/ paths contain '='
+        apk_path, pkg = body.rsplit("=", 1)
+        apk_path = apk_path.strip()
+        pkg = pkg.strip()
+        if not apk_path or not pkg:
+            continue
+        try:
+            st = os.stat(apk_path)
+            size = st.st_size
+        except OSError:
+            continue
+        is_sys = not apk_path.startswith("/data/app/")
+        parts = [p for p in pkg.split(".") if p]
+        label = parts[-1] if parts else pkg
+        if len(parts) >= 2 and label.lower() in ("android", "app", "mobile", "client", "main", "release"):
+            label = f"{parts[-2]}.{label}"
+        apps.append({
+            "label": label,
+            "package": pkg,
+            "apk_path": apk_path,
+            "size": size,
+            "system": is_sys,
+        })
+    apps.sort(key=lambda x: (x["label"].lower(), x["package"].lower()))
+    return apps
 
 
 def get_dir_stats(project_dir: Path) -> dict:
@@ -664,22 +716,28 @@ class JadxHandler(BaseHTTPRequestHandler):
 
     def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def send_bytes(self, data: bytes, content_type: str, status=200, extra_headers=None):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
@@ -712,6 +770,11 @@ class JadxHandler(BaseHTTPRequestHandler):
                 "home": "/data/data/com.termux/files/home" if Path("/data/data/com.termux/files/home").exists() else str(Path.home()),
                 "cpu_count": os.cpu_count() or 4,
             })
+            return
+
+        if path == "/api/apps":
+            include_sys = qs.get("system", ["0"])[0] == "1"
+            self.send_json({"apps": list_installed_apps(include_system=include_sys)})
             return
 
         if path == "/api/browse":
